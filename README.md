@@ -70,6 +70,8 @@ python -m unittest -v test_ls_export
 
 If your product depends on Lemon Squeezy license keys, I can set up a replacement key server for a fixed price: your existing keys and activations loaded from this export, your app switched to it, before March 31. I can also move subscriptions and checkout to your new provider. Open an issue titled "Migration help" with the counts from your REPORT.md, and I'll reply with a price and a date.
 
+Fixed prices, the $49 audit and how ordering works are on one page: https://crewzo.dev/keys/
+
 ## License
 
 MIT
