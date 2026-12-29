@@ -1,0 +1,89 @@
+{
+ "counts": {
+  "customers": 3,
+  "discounts": 0,
+  "files": 2,
+  "license-key-instances": 3,
+  "order-items": 7,
+  "orders": 7,
+  "subscription-invoices": 4
+ },
+ "format": 1,
+ "license_keys": {
+  "by_status": {
+   "active": 1,
+   "disabled": 1,
+   "expired": 1,
+   "inactive": 1
+  },
+  "test_mode": 0,
+  "total": 4,
+  "usable": 2,
+  "usable_activations": 2,
+  "usable_activations_unknown": 0,
+  "usable_by_activation_limit": {
+   "2-5": 1,
+   "unlimited": 1
+  },
+  "usable_expiry": {
+   "before_shutdown": 1,
+   "never": 1
+  }
+ },
+ "prices": {
+  "by_category": {
+   "one_time": 1,
+   "subscription": 1
+  },
+  "total": 2
+ },
+ "products": {
+  "by_status": {
+   "draft": 1,
+   "published": 1
+  },
+  "total": 2
+ },
+ "shutdown": "2027-03-31",
+ "stores": [
+  {
+   "country": "US",
+   "currency": "USD"
+  }
+ ],
+ "subscriptions": {
+  "by_status": {
+   "active": 2,
+   "expired": 1,
+   "other": 1,
+   "past_due": 1
+  },
+  "still_billing": 3,
+  "still_billing_by_interval": {
+   "month": 2,
+   "unknown": 1
+  },
+  "still_billing_by_processor": {
+   "other": 1,
+   "paypal": 1,
+   "stripe": 1
+  },
+  "still_billing_next_renewal": {
+   "before_shutdown": 1,
+   "none": 1,
+   "on_or_after_shutdown": 1
+  },
+  "test_mode": 0,
+  "total": 5
+ },
+ "tool": "lemonsqueezy-export",
+ "webhooks": {
+  "events": {
+   "license_key_created": 1,
+   "order_created": 1,
+   "other": 1
+  },
+  "test_mode": 0,
+  "total": 1
+ }
+}
