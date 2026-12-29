@@ -62,6 +62,18 @@ def check_api_url(url: Any) -> str:
     return url
 
 
+class ApiOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only inside https://api.lemonsqueezy.com/v1/; urllib would otherwise carry the key to any host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_api_url(urllib.parse.urljoin(req.full_url, newurl))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+# Our own opener, so the redirect check holds even when another program installed a global one.
+OPENER = urllib.request.build_opener(ApiOnlyRedirects)
+
+
 def make_fetcher(api_key: str, sleep: Callable[[float], None] = time.sleep) -> Fetcher:
     last = [0.0]
 
@@ -74,7 +86,7 @@ def make_fetcher(api_key: str, sleep: Callable[[float], None] = time.sleep) -> F
             last[0] = time.monotonic()
             req = urllib.request.Request(url, headers={**HEADERS, "Authorization": f"Bearer {api_key}"})
             try:
-                with urllib.request.urlopen(req, timeout=60) as resp:
+                with OPENER.open(req, timeout=60) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 if exc.code == 429 or exc.code >= 500:

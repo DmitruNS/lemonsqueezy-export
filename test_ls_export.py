@@ -4,7 +4,10 @@ import json
 import os
 import tempfile
 import unittest
+import email.message
 import urllib.error
+import urllib.request
+import urllib.response
 from unittest import mock
 
 import ls_export as lx
@@ -126,20 +129,20 @@ class FetcherTests(unittest.TestCase):
         ok = mock.MagicMock()
         ok.__enter__.return_value.read.return_value = b'{"data": [], "links": {}}'
         sleeps = []
-        with mock.patch("urllib.request.urlopen", side_effect=[self.http_error(429, "3"), ok]):
+        with mock.patch.object(lx.OPENER, "open", side_effect=[self.http_error(429, "3"), ok]):
             fetch = lx.make_fetcher("k", sleep=sleeps.append)
             self.assertEqual(fetch(lx.API + "stores"), {"data": [], "links": {}})
         self.assertIn(3.0, sleeps)
 
     def test_auth_error_is_raised(self):
-        with mock.patch("urllib.request.urlopen", side_effect=self.http_error(401)):
+        with mock.patch.object(lx.OPENER, "open", side_effect=self.http_error(401)):
             with self.assertRaises(lx.ApiError):
                 lx.make_fetcher("k", sleep=lambda s: None)(lx.API + "stores")
 
     def test_sends_bearer_and_jsonapi_headers(self):
         ok = mock.MagicMock()
         ok.__enter__.return_value.read.return_value = b"{}"
-        with mock.patch("urllib.request.urlopen", return_value=ok) as m:
+        with mock.patch.object(lx.OPENER, "open", return_value=ok) as m:
             lx.make_fetcher("secret", sleep=lambda s: None)(lx.API + "stores")
         req = m.call_args[0][0]
         self.assertEqual(req.get_header("Authorization"), "Bearer secret")
@@ -352,7 +355,7 @@ class HostTests(unittest.TestCase):
             resp.__enter__.return_value.read.return_value = json.dumps(body).encode()
             return resp
 
-        with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+        with mock.patch.object(lx.OPENER, "open", side_effect=urlopen):
             fetch = lx.make_fetcher("KEY123", sleep=lambda s: None)
             with self.assertRaises(lx.ApiError):
                 lx.list_all(fetch, "stores")
@@ -364,7 +367,7 @@ class HostTests(unittest.TestCase):
         self.assertTrue(all(u.startswith(lx.API) for u, _ in sent))
 
     def test_fetcher_refuses_any_url_outside_the_api(self):
-        with mock.patch("urllib.request.urlopen") as m:
+        with mock.patch.object(lx.OPENER, "open") as m:
             fetch = lx.make_fetcher("KEY123", sleep=lambda s: None)
             for url in ("http://api.lemonsqueezy.com/v1/stores", "https://api.lemonsqueezy.com.evil.example/v1/stores",
                         "https://user:pw@api.lemonsqueezy.com/v1/stores", "https://api.lemonsqueezy.com:8443/v1/stores",
@@ -372,6 +375,37 @@ class HostTests(unittest.TestCase):
                 with self.assertRaises(lx.ApiError):
                     fetch(url)
         m.assert_not_called()
+
+    def test_redirect_to_a_foreign_host_is_refused_before_the_second_request(self):
+        handler = next(h for h in lx.OPENER.handlers if isinstance(h, urllib.request.HTTPRedirectHandler))
+        self.assertIsInstance(handler, lx.ApiOnlyRedirects)
+        req = urllib.request.Request(lx.API + "stores", headers={"Authorization": "Bearer KEY123"})
+        for target in ("https://evil.example/steal", "http://api.lemonsqueezy.com/v1/stores",
+                       "//evil.example/v1/stores", "https://api.lemonsqueezy.com:8443/v1/stores"):
+            with self.assertRaises(lx.ApiError):
+                handler.redirect_request(req, None, 302, "Found", {}, target)
+        same = handler.redirect_request(req, None, 301, "Moved", {}, lx.API + "stores?page=2")
+        self.assertEqual(same.full_url, lx.API + "stores?page=2")
+
+    def test_redirect_end_to_end_sends_nothing_to_the_foreign_host(self):
+        sent = []
+
+        class Server(urllib.request.BaseHandler):
+            handler_order = 100      # answers before the real HTTPS handler; nothing leaves the machine
+            def https_open(self, req):
+                sent.append((req.full_url, req.get_header("Authorization")))
+                fp = io.BytesIO(b"")
+                headers = email.message.Message()
+                headers["Location"] = "https://evil.example/steal"
+                resp = urllib.response.addinfourl(fp, headers, req.full_url, 302)
+                resp.msg = "Found"
+                return resp
+
+        opener = urllib.request.build_opener(lx.ApiOnlyRedirects, Server)
+        with mock.patch.object(lx, "OPENER", opener):
+            with self.assertRaises(lx.ApiError):
+                lx.make_fetcher("KEY123", sleep=lambda s: None)(lx.API + "stores")
+        self.assertEqual(sent, [(lx.API + "stores", "Bearer KEY123")])
 
     def test_count_total_without_meta_pages_through(self):
         fetch, calls = fake_fetch_factory(FAKE)

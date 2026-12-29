@@ -77,7 +77,7 @@ So two groups of sellers need more than the guided tool: anyone whose app checks
 ## Notes
 
 - Use a live-mode API key. A test-mode key returns your test store, and the report warns if it sees test objects.
-- Links from API responses are followed only when they point to `https://api.lemonsqueezy.com/v1/`; anything else stops the run before a request is made, so the key isn't sent elsewhere.
+- Links from API responses are followed only when they point to `https://api.lemonsqueezy.com/v1/`; anything else stops the run before a request is made, so the key isn't sent elsewhere. The same check applies to HTTP redirects: a redirect to any other address stops the run instead of being followed.
 - The script stays under the API limit of 300 calls per minute and retries on `429` and server errors.
 - API keys stay in your environment. The script talks only to `api.lemonsqueezy.com`.
 - The export holds customer names and emails. Keep the folder somewhere private.
