@@ -150,5 +150,190 @@ class FetcherTests(unittest.TestCase):
             self.assertEqual(lx.main([]), 2)
 
 
+
+# Audit mode. Every string below that looks like customer data must never reach audit.json or AUDIT.md.
+PII = ["Acme Secret Store", "acme-secret", "acme.example.org", "Jane Roe", "jane@example.com", "john@example.com",
+       "38b1460a-5104-4067-a91d-77b872934d51", "XXXX-77b872934d51", "4242", "hooks.example.org", "whsec_9f8e7d",
+       "Secret Pro Plan", "portal.example.net", "MacBook of Jane"]
+
+AUDIT_FAKE = {
+    "stores": [obj(1, name="Acme Secret Store", slug="acme-secret", domain="acme.example.org", country="US",
+                   currency="USD", url="https://acme.example.org")],
+    "products": [obj(5, name="Secret Pro Plan", status="published", buy_now_url="https://acme.example.org/buy/1"),
+                 obj(8, name="Secret Pro Plan draft", status="draft")],
+    "prices": [obj(7, variant_id=6, category="subscription", renewal_interval_unit="month"),
+               obj(9, variant_id=10, category="one_time", renewal_interval_unit=None)],
+    "subscriptions": [
+        obj(1, status="active", payment_processor="stripe", variant_id=6, renews_at="2027-02-01T00:00:00.000000Z",
+            user_name="Jane Roe", user_email="jane@example.com", card_last_four="4242",
+            urls={"customer_portal": "https://portal.example.net/x"}),
+        obj(2, status="active", payment_processor="paypal", variant_id=6, renews_at="2027-04-15T00:00:00.000000Z",
+            user_name="John Doe", user_email="john@example.com"),
+        obj(3, status="past_due", payment_processor="jane@example.com", variant_id=99, renews_at=None),
+        obj(4, status="expired", payment_processor="stripe", variant_id=6),
+        obj(5, status="Jane Roe", payment_processor="stripe", variant_id=6),
+    ],
+    "license-keys": [
+        obj(10, status="active", disabled=False, instances_count=2, activation_limit=3, expires_at=None,
+            key="38b1460a-5104-4067-a91d-77b872934d51", key_short="XXXX-77b872934d51", user_email="jane@example.com"),
+        obj(11, status="inactive", disabled=False, instances_count=0, activation_limit=None,
+            expires_at="2027-01-10T00:00:00.000000Z"),
+        obj(12, status="expired", disabled=False, instances_count=1, activation_limit=1),
+        obj(13, status="active", disabled=True, instances_count=5, activation_limit=10),
+    ],
+    "webhooks": [obj(70, url="https://hooks.example.org/ls", secret="whsec_9f8e7d",
+                     events=["order_created", "license_key_created", "https://hooks.example.org/evil"])],
+}
+AUDIT_TOTALS = {"customers": 3, "orders": 7, "order-items": 7, "subscription-invoices": 4,
+                "license-key-instances": 3, "discounts": 0, "files": 2}
+
+
+def audit_fetch_factory(data=AUDIT_FAKE, totals=AUDIT_TOTALS):
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        resource = url[len(lx.API):].split("?")[0]
+        if resource in lx.AUDIT_COUNT_ONLY:
+            assert "page%5Bsize%5D=1" in url, url
+            return {"data": [obj(999, name="Jane Roe", user_email="jane@example.com")],
+                    "links": {}, "meta": {"page": {"total": totals[resource]}}}
+        return {"data": data.get(resource, []), "links": {}}
+
+    return fetch, calls
+
+
+class AuditTests(unittest.TestCase):
+    def run_audit(self, scan_dir=None):
+        fetch, calls = audit_fetch_factory()
+        d = tempfile.mkdtemp()
+        audit = lx.run_audit(fetch, d, scan_dir, log=lambda m: None)
+        with open(os.path.join(d, "audit.json"), encoding="utf-8") as fh:
+            raw_json = fh.read()
+        with open(os.path.join(d, "AUDIT.md"), encoding="utf-8") as fh:
+            raw_md = fh.read()
+        return audit, raw_json, raw_md, sorted(os.listdir(d)), calls
+
+    def test_writes_only_the_two_audit_files(self):
+        _, _, _, files, _ = self.run_audit()
+        self.assertEqual(files, ["AUDIT.md", "audit.json"])
+
+    def test_no_customer_data_in_either_file(self):
+        _, raw_json, raw_md, _, _ = self.run_audit()
+        for text in (raw_json, raw_md):
+            for secret in PII:
+                self.assertNotIn(secret, text)
+        self.assertNotIn("@", raw_json)
+        self.assertNotIn("http", raw_json)
+
+    def test_count_only_resources_are_never_downloaded(self):
+        _, _, _, _, calls = self.run_audit()
+        for resource in lx.AUDIT_COUNT_ONLY:
+            urls = [u for u in calls if u[len(lx.API):].split("?")[0] == resource]
+            self.assertEqual(len(urls), 1)
+            self.assertIn("page%5Bsize%5D=1", urls[0])
+
+    def test_aggregates(self):
+        a, _, _, _, _ = self.run_audit()
+        self.assertEqual(a["stores"], [{"country": "US", "currency": "USD"}])
+        self.assertEqual(a["products"], {"total": 2, "by_status": {"draft": 1, "published": 1}})
+        self.assertEqual(a["prices"]["by_category"], {"one_time": 1, "subscription": 1})
+        s = a["subscriptions"]
+        self.assertEqual(s["still_billing"], 3)
+        self.assertEqual(s["by_status"], {"active": 2, "expired": 1, "other": 1, "past_due": 1})
+        self.assertEqual(s["still_billing_by_processor"], {"other": 1, "paypal": 1, "stripe": 1})
+        self.assertEqual(s["still_billing_by_interval"], {"month": 2, "unknown": 1})
+        self.assertEqual(s["still_billing_next_renewal"],
+                         {"before_shutdown": 1, "none": 1, "on_or_after_shutdown": 1})
+        k = a["license_keys"]
+        self.assertEqual(k["by_status"], {"active": 1, "disabled": 1, "expired": 1, "inactive": 1})
+        self.assertEqual((k["usable"], k["usable_activations"]), (2, 2))
+        self.assertEqual(k["usable_by_activation_limit"], {"2-5": 1, "unlimited": 1})
+        self.assertEqual(k["usable_expiry"], {"before_shutdown": 1, "never": 1})
+        self.assertEqual(a["webhooks"], {"total": 1, "events": {"license_key_created": 1, "order_created": 1,
+                                                                 "other": 1}, "test_mode": 0})
+        self.assertEqual(a["counts"], AUDIT_TOTALS)
+
+    def test_bad_country_and_currency_become_other(self):
+        a = lx.build_audit({"stores": [obj(1, country="jane@example.com", currency="usd")]}, {})
+        self.assertEqual(a["stores"], [{"country": "other", "currency": "other"}])
+
+    def test_guard_refuses_free_text(self):
+        a = lx.build_audit(AUDIT_FAKE, AUDIT_TOTALS)
+        lx.check_no_free_text(a)
+        for poison in ({"subscriptions": {"by_status": {"jane@example.com": 1}}},
+                       {"stores": [{"country": "US", "currency": "USD", "name": "Acme Secret Store"}]},
+                       {"stores": [{"country": "us", "currency": "USD"}]},
+                       {"webhooks": {"events": {"order_created": "https://hooks.example.org"}}},
+                       {"counts": {"customers": 1.5}}):
+            with self.assertRaises(ValueError):
+                lx.check_no_free_text({**a, **poison})
+
+    def test_guard_runs_before_any_file_is_written(self):
+        fetch, _ = audit_fetch_factory()
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "ls-audit")
+            leaky = lambda *args, **kw: {"stores": [{"country": "US", "currency": "USD", "email": "jane@example.com"}]}
+            with mock.patch.object(lx, "build_audit", leaky):
+                with self.assertRaises(ValueError):
+                    lx.run_audit(fetch, out, log=lambda m: None)
+            self.assertFalse(os.path.exists(out))
+
+    def test_count_total_falls_back_without_meta(self):
+        fetch, _ = fake_fetch_factory(FAKE)
+        self.assertEqual(lx.count_total(fetch, "customers"), 3)
+
+    def test_scan_code_counts_without_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "src", "secret-client-name"))
+            os.makedirs(os.path.join(root, "node_modules", "pkg"))
+            with open(os.path.join(root, "src", "secret-client-name", "license.ts"), "w") as fh:
+                fh.write("import { validateLicense, activateLicense } from '@lemonsqueezy/lemonsqueezy.js'\n"
+                         "await validateLicense(key)\nawait activateLicense(key, 'x')\n"
+                         "const sig = req.headers['x-signature']\n")
+            with open(os.path.join(root, "src", "notes.txt"), "w") as fh:
+                fh.write("validateLicense(\n")              # not a code file: skipped
+            with open(os.path.join(root, "node_modules", "pkg", "index.js"), "w") as fh:
+                fh.write("validateLicense(x)\n")            # vendored: skipped
+            code = lx.scan_code(root)
+            fetch, _ = audit_fetch_factory()
+            d = tempfile.mkdtemp()
+            a = lx.run_audit(fetch, d, root, log=lambda m: None)
+            with open(os.path.join(d, "audit.json")) as fh:
+                raw = fh.read()
+        self.assertEqual((code["files_scanned"], code["files_with_matches"]), (1, 1))
+        self.assertEqual(code["patterns"]["license_api_validate"], 1)
+        self.assertEqual(code["patterns"]["license_api_activate"], 1)
+        self.assertEqual(code["patterns"]["webhook_signature"], 1)
+        self.assertEqual(code["patterns"]["js_sdk"], 1)
+        self.assertEqual(a["code"], code)
+        self.assertNotIn("secret-client-name", raw)
+        self.assertNotIn("license.ts", raw)
+
+    def test_test_mode_note(self):
+        a = lx.build_audit({"subscriptions": [obj(1, status="active", test_mode=True)]}, {})
+        self.assertIn("test_mode = true", lx.render_audit(a))
+
+    def test_cli_rejects_bad_combinations(self):
+        with mock.patch.dict(os.environ, {"LEMONSQUEEZY_API_KEY": "k"}):
+            for argv in (["--scan-code", "."], ["--audit", "--only", "orders"], ["--audit", "--scan-code", "/no/such/dir"]):
+                with mock.patch("sys.stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit) as cm:
+                        lx.main(argv)
+                self.assertEqual(cm.exception.code, 2)
+
+    def test_cli_audit_default_folder(self):
+        fetch, _ = audit_fetch_factory()
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LEMONSQUEEZY_API_KEY": "k"}), \
+                mock.patch.object(lx, "make_fetcher", lambda key: fetch), mock.patch("sys.stdout", io.StringIO()), \
+                mock.patch("sys.stderr", io.StringIO()):
+            cwd = os.getcwd()
+            os.chdir(d)
+            try:
+                self.assertEqual(lx.main(["--audit"]), 0)
+                self.assertEqual(sorted(os.listdir(os.path.join(d, "ls-audit"))), ["AUDIT.md", "audit.json"])
+            finally:
+                os.chdir(cwd)
+
 if __name__ == "__main__":
     unittest.main()

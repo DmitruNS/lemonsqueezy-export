@@ -40,6 +40,27 @@ Lemon Squeezy's migration docs say Managed Payments doesn't deliver files, links
 
 The full file is [example/REPORT.md](example/REPORT.md).
 
+## Audit mode
+
+`--audit` writes two small files instead of the full export, for when you want someone else to look at your store without handing over customer data:
+
+```
+export LEMONSQUEEZY_API_KEY=...
+python ls_export.py --audit                       # writes ls-audit/audit.json and ls-audit/AUDIT.md
+python ls_export.py --audit --scan-code ./my-app  # also counts Lemon Squeezy calls in your source
+```
+
+Both files hold counts only ([example/AUDIT.md](example/AUDIT.md)): stores by country and currency, products and prices by type, subscriptions by status, payment processor, billing interval and whether the next renewal falls before March 31, 2027, license keys by status, activation limit and expiry, webhook endpoints and the events they listen to, and totals for customers, orders, invoices, activations, discounts and files.
+
+What keeps customer data out:
+
+- Customers, orders, order items, invoices, activations, discounts and files are counted from the API's page total (`meta.page.total`), so those objects are never downloaded.
+- Every text value in `audit.json` comes from a fixed list in the script (statuses, event names, two-letter country and three-letter currency codes). Anything else is counted as `other`.
+- Before writing, the script checks the whole audit against those lists and stops without writing anything if a value doesn't fit.
+- `--scan-code` reports how many times each kind of call appears and how many files have one. No file names, paths or lines.
+
+Lemon Squeezy's API docs list no permission settings for keys, so treat a key as able to do everything your account can. Create a separate key for the run and delete it in Settings » API afterwards.
+
 ## What Lemon Squeezy's own migration covers
 
 From the [shutdown post](https://www.lemonsqueezy.com/blog/saying-goodbye-to-lemon-squeezy) (November 16, 2026) and the [migration docs](https://docs.lemonsqueezy.com/migration), as of December 24, 2026:
@@ -68,7 +89,7 @@ python -m unittest -v test_ls_export
 
 ## Need help with the move?
 
-If your product depends on Lemon Squeezy license keys, I can set up a replacement key server for a fixed price: your existing keys and activations loaded from this export, your app switched to it, before March 31. I can also move subscriptions and checkout to your new provider. Open an issue titled "Migration help" with the counts from your REPORT.md, and I'll reply with a price and a date.
+If your product depends on Lemon Squeezy license keys, I can set up a replacement key server for a fixed price: your existing keys and activations loaded from this export, your app switched to it, before March 31. I can also move subscriptions and checkout to your new provider. Open an issue titled "Migration help" with the counts from your REPORT.md or your AUDIT.md, and I'll reply with a price and a date.
 
 Fixed prices, the $49 audit and how ordering works are on one page: https://crewzo.dev/keys/
 

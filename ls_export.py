@@ -7,6 +7,10 @@
 Writes one JSON file (raw API objects) and one CSV file per resource, plus
 REPORT.md: what can move to another provider and what needs its own plan.
 
+    python ls_export.py --audit [--scan-code ./my-app]
+
+writes only ls-audit/audit.json and ls-audit/AUDIT.md: counts, no customer data.
+
 Zero dependencies. Python 3.8+.
 API reference: https://docs.lemonsqueezy.com/api (checked 2026-12-24)
 """
@@ -17,6 +21,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -167,25 +172,322 @@ def export(fetch: Fetcher, out: str, resources: Sequence[str] = RESOURCES,
     return data
 
 
+# --- Audit mode -------------------------------------------------------------------------------------
+# --audit writes only audit.json and AUDIT.md: counts over values from fixed lists. No names, emails,
+# keys, URLs, store names or free text from your store can reach them: every value is either a count
+# or one of the strings below, and anything else is counted as "other".
+
+AUDIT_FORMAT = 1
+AUDIT_DETAIL = ["stores", "products", "prices", "subscriptions", "license-keys", "webhooks"]
+AUDIT_COUNT_ONLY = ["customers", "orders", "order-items", "subscription-invoices",
+                    "license-key-instances", "discounts", "files"]   # read as meta.page.total, objects never downloaded
+LIVE_STATUSES = ("on_trial", "active", "paused", "past_due", "unpaid")
+SUB_STATUSES = LIVE_STATUSES + ("cancelled", "expired")
+PROCESSORS = ("stripe", "paypal")
+KEY_STATUSES = ("inactive", "active", "expired", "disabled")
+PRODUCT_STATUSES = ("draft", "published")
+PRICE_CATEGORIES = ("one_time", "subscription", "lead_magnet", "pwyw")
+INTERVALS = ("day", "week", "month", "year")
+# https://docs.lemonsqueezy.com/help/webhooks/event-types (checked 2026-12-29)
+WEBHOOK_EVENTS = (
+    "order_created", "order_refunded", "subscription_created", "subscription_updated", "subscription_cancelled",
+    "subscription_resumed", "subscription_expired", "subscription_paused", "subscription_unpaused",
+    "subscription_payment_success", "subscription_payment_failed", "subscription_payment_recovered",
+    "subscription_payment_refunded", "subscription_plan_changed", "subscription_migrated",
+    "license_key_created", "license_key_updated", "affiliate_activated", "customer_updated",
+)
+# What --scan-code counts in your source. Function names from @lemonsqueezy/lemonsqueezy.js 4.0.0.
+CODE_PATTERNS = {
+    "license_api_validate": r"licenses/validate|\bvalidateLicense\s*\(",
+    "license_api_activate": r"licenses/activate|\bactivateLicense\s*\(",
+    "license_api_deactivate": r"licenses/deactivate|\bdeactivateLicense\s*\(",
+    "checkout_api": r"/v1/checkouts|\bcreateCheckout\s*\(",
+    "checkout_links": r"\.lemonsqueezy\.com/(?:buy|checkout)/",
+    "overlay_script": r"lemon\.js|\bLemonSqueezy\.Url\.Open\b|lemonsqueezy-button",
+    "webhook_signature": r"[Xx]-[Ss]ignature",
+    "subscriptions_api": r"/v1/subscriptions|\b(?:getSubscription|updateSubscription|cancelSubscription|listSubscriptions)\s*\(",
+    "usage_records_api": r"/v1/usage-records|\bcreateUsageRecord\s*\(",
+    "customer_portal": r"customer_portal|urls\.customer_portal",
+    "api_base_url": r"api\.lemonsqueezy\.com",
+    "js_sdk": r"@lemonsqueezy/lemonsqueezy\.js",
+    "laravel_package": r"lmsqueezy/laravel|LemonSqueezy\\\\Laravel|LemonSqueezy\\Laravel",
+}
+SKIP_DIRS = {".git", "node_modules", "vendor", ".venv", "venv", "dist", "build", ".next", "__pycache__", "target"}
+CODE_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py", ".php", ".rb", ".go", ".rs", ".java", ".kt",
+             ".cs", ".swift", ".vue", ".svelte", ".html", ".blade.php", ".twig", ".json", ".yml", ".yaml", ".env.example"}
+MAX_FILE = 2_000_000
+
+
+def pick(value: Any, allowed: Sequence[str]) -> str:
+    return value if isinstance(value, str) and value in allowed else "other"
+
+
+def date_bucket(value: Any) -> str:
+    """'none', 'before_shutdown' or 'on_or_after_shutdown' for an ISO 8601 date-time."""
+    if not isinstance(value, str) or len(value) < 10:
+        return "none"
+    return "before_shutdown" if value[:10] < SHUTDOWN else "on_or_after_shutdown"
+
+
+def limit_bucket(value: Any) -> str:
+    if not isinstance(value, int) or value <= 0:
+        return "unlimited"
+    return "1" if value == 1 else "2-5" if value <= 5 else "6+"
+
+
+def counted(values: Iterable[str]) -> Dict[str, int]:
+    return dict(sorted(Counter(values).items()))
+
+
+def count_total(fetch: Fetcher, resource: str) -> int:
+    page = fetch(f"{API}{resource}?page%5Bsize%5D=1")
+    total = ((page.get("meta") or {}).get("page") or {}).get("total")
+    if isinstance(total, int):
+        return total
+    return len(list_all(fetch, resource))
+
+
+def build_audit(data: Dict[str, List[Dict[str, Any]]], totals: Dict[str, int],
+                code: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    stores = attrs(data.get("stores", []))
+    products = attrs(data.get("products", []))
+    prices = data.get("prices", [])
+    subs = attrs(data.get("subscriptions", []))
+    keys = attrs(data.get("license-keys", []))
+    hooks = attrs(data.get("webhooks", []))
+
+    interval_by_variant: Dict[str, str] = {}
+    for p in prices:
+        a = p.get("attributes") or {}
+        if a.get("category") == "subscription":
+            interval_by_variant[str(a.get("variant_id"))] = pick(a.get("renewal_interval_unit"), INTERVALS)
+    live = [s for s in subs if s.get("status") in LIVE_STATUSES]
+
+    def key_status(k: Dict[str, Any]) -> str:
+        return "disabled" if k.get("disabled") else pick(k.get("status"), KEY_STATUSES)
+
+    usable = [k for k in keys if key_status(k) in ("active", "inactive")]
+    audit: Dict[str, Any] = {
+        "format": AUDIT_FORMAT,
+        "tool": "lemonsqueezy-export",
+        "shutdown": SHUTDOWN,
+        "stores": sorted(({"country": c if isinstance(c, str) and len(c) == 2 and c.isalpha() and c.isupper() else "other",
+                           "currency": v if isinstance(v, str) and len(v) == 3 and v.isalpha() and v.isupper() else "other"}
+                          for c, v in ((s.get("country"), s.get("currency")) for s in stores)),
+                         key=lambda x: (x["country"], x["currency"])),
+        "products": {"total": len(products), "by_status": counted(pick(p.get("status"), PRODUCT_STATUSES) for p in products)},
+        "prices": {"total": len(prices),
+                   "by_category": counted(pick((p.get("attributes") or {}).get("category"), PRICE_CATEGORIES) for p in prices)},
+        "subscriptions": {
+            "total": len(subs),
+            "by_status": counted(pick(s.get("status"), SUB_STATUSES) for s in subs),
+            "still_billing": len(live),
+            "still_billing_by_processor": counted(pick(s.get("payment_processor"), PROCESSORS) for s in live),
+            "still_billing_by_interval": counted(interval_by_variant.get(str(s.get("variant_id")), "unknown") for s in live),
+            "still_billing_next_renewal": counted(date_bucket(s.get("renews_at")) for s in live),
+            "test_mode": sum(1 for s in subs if s.get("test_mode")),
+        },
+        "license_keys": {
+            "total": len(keys),
+            "by_status": counted(key_status(k) for k in keys),
+            "usable": len(usable),
+            "usable_activations": sum(int(k.get("instances_count") or 0) for k in usable),
+            "usable_by_activation_limit": counted(limit_bucket(k.get("activation_limit")) for k in usable),
+            "usable_expiry": counted("never" if not k.get("expires_at") else date_bucket(k.get("expires_at")) for k in usable),
+            "test_mode": sum(1 for k in keys if k.get("test_mode")),
+        },
+        "webhooks": {
+            "total": len(hooks),
+            "events": counted(pick(e, WEBHOOK_EVENTS) for h in hooks for e in (h.get("events") or [])),
+            "test_mode": sum(1 for h in hooks if h.get("test_mode")),
+        },
+        "counts": {r: int(totals.get(r, 0)) for r in AUDIT_COUNT_ONLY},
+    }
+    if code is not None:
+        audit["code"] = code
+    return audit
+
+
+AUDIT_KEYS = ("format", "tool", "shutdown", "stores", "products", "prices", "subscriptions", "license_keys",
+              "webhooks", "counts", "code", "total", "by_status", "by_category", "still_billing",
+              "still_billing_by_processor", "still_billing_by_interval", "still_billing_next_renewal",
+              "test_mode", "usable", "usable_activations", "usable_by_activation_limit", "usable_expiry",
+              "events", "country", "currency", "files_scanned", "files_with_matches", "patterns")
+AUDIT_WORDS = frozenset(SUB_STATUSES + PROCESSORS + KEY_STATUSES + PRODUCT_STATUSES + PRICE_CATEGORIES + INTERVALS
+                        + WEBHOOK_EVENTS + tuple(CODE_PATTERNS) + tuple(AUDIT_COUNT_ONLY) + AUDIT_KEYS
+                        + ("other", "unknown", "none", "never", "unlimited", "1", "2-5", "6+", "before_shutdown",
+                           "on_or_after_shutdown", "lemonsqueezy-export", SHUTDOWN))
+
+
+def check_no_free_text(audit: Dict[str, Any]) -> None:
+    """Refuse to write an audit that holds anything except counts and the fixed words above."""
+
+    def bad(path: str) -> ValueError:
+        return ValueError(f"audit would contain a value outside the fixed lists at {path or 'top level'}")
+
+    def walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k not in AUDIT_WORDS:
+                    raise bad(f"{path}.{k}")
+                walk(v, f"{path}.{k}")
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, path)
+        elif isinstance(node, (bool, int)):
+            return
+        elif isinstance(node, str):
+            code = (path.endswith(".country") and len(node) == 2 or path.endswith(".currency") and len(node) == 3) \
+                and node.isalpha() and node.isupper()
+            if not (node in AUDIT_WORDS or code):
+                raise bad(path)
+        else:
+            raise bad(path)
+
+    walk(audit, "")
+
+
+def scan_code(root: str) -> Dict[str, Any]:
+    """Count Lemon Squeezy calls in your source. Returns counts only: no file names, no lines."""
+    compiled = {k: re.compile(v) for k, v in CODE_PATTERNS.items()}
+    hits = Counter({k: 0 for k in CODE_PATTERNS})
+    scanned = matched = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for name in filenames:
+            lower = name.lower()
+            if not any(lower.endswith(e) for e in CODE_EXTS) and lower != ".env.example":
+                continue
+            path = os.path.join(dirpath, name)
+            try:
+                if os.path.getsize(path) > MAX_FILE:
+                    continue
+                with open(path, encoding="utf-8", errors="ignore") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            scanned += 1
+            found = False
+            for k, rx in compiled.items():
+                n = len(rx.findall(text))
+                if n:
+                    hits[k] += n
+                    found = True
+            matched += found
+    return {"files_scanned": scanned, "files_with_matches": matched, "patterns": dict(sorted(hits.items()))}
+
+
+ELIGIBILITY = "https://docs.stripe.com/payments/managed-payments/eligibility"
+MIGRATION_DOCS = "https://docs.lemonsqueezy.com/migration"
+
+
+def render_audit(audit: Dict[str, Any]) -> str:
+    s, k, w, c = audit["subscriptions"], audit["license_keys"], audit["webhooks"], audit["counts"]
+
+    def items(d: Dict[str, int]) -> str:
+        return ", ".join(f"{name} {n}" for name, n in d.items()) or "none"
+
+    lines = [
+        "# Lemon Squeezy audit summary",
+        "",
+        "Counts only. This file and audit.json hold no names, emails, license keys, URLs or store names, "
+        "so you can send them to someone helping with the move.",
+        "",
+        f"Lemon Squeezy stops processing payments, including subscription renewals, on {audit['shutdown']}.",
+        "",
+        "## Stores",
+        "",
+    ]
+    lines += [f"- country {st['country']}, currency {st['currency']}" for st in audit["stores"]] or ["- none"]
+    lines += ["", f"Stripe Managed Payments is open only to businesses in the locations on {ELIGIBILITY}. "
+                  "Check your country there.", "",
+              "## Catalog", "",
+              f"- products: {audit['products']['total']} ({items(audit['products']['by_status'])})",
+              f"- prices by category: {items(audit['prices']['by_category'])}",
+              f"- files: {c['files']}. Lemon Squeezy's migration docs ({MIGRATION_DOCS}) say Managed Payments "
+              "doesn't deliver files, links or license keys.",
+              "", "## Subscriptions", "",
+              f"- all: {s['total']} ({items(s['by_status'])})",
+              f"- still billing: {s['still_billing']}",
+              f"- still billing, by payment processor: {items(s['still_billing_by_processor'])}",
+              f"- still billing, by interval: {items(s['still_billing_by_interval'])}",
+              f"- still billing, next renewal: {items(s['still_billing_next_renewal'])}",
+              "", f"Lemon Squeezy's migration docs ({MIGRATION_DOCS}) say PayPal subscriptions can't migrate.",
+              "", "## License keys", "",
+              f"- all: {k['total']} ({items(k['by_status'])})",
+              f"- usable (active or inactive, not disabled): {k['usable']}, with {k['usable_activations']} activation(s)",
+              f"- usable, by activation limit: {items(k['usable_by_activation_limit'])}",
+              f"- usable, expiry: {items(k['usable_expiry'])}",
+              "", "## Webhooks", "",
+              f"- endpoints: {w['total']}",
+              f"- events: {items(w['events'])}",
+              "", "## Other counts", "",
+              f"- {items(c)}"]
+    if "code" in audit:
+        cd = audit["code"]
+        used = {name: n for name, n in cd["patterns"].items() if n}
+        lines += ["", "## Your code", "",
+                  f"- files scanned: {cd['files_scanned']}, with Lemon Squeezy calls: {cd['files_with_matches']}",
+                  f"- calls found: {items(used)}"]
+    if s["test_mode"] or k["test_mode"] or w["test_mode"]:
+        lines += ["", "**Note:** some objects have test_mode = true. Check that you used a live-mode API key."]
+    return "\n".join(lines) + "\n"
+
+
+def run_audit(fetch: Fetcher, out: str, scan_dir: Optional[str] = None,
+              log: Callable[[str], None] = lambda m: print(m, file=sys.stderr)) -> Dict[str, Any]:
+    data: Dict[str, List[Dict[str, Any]]] = {}
+    for resource in AUDIT_DETAIL:
+        data[resource] = list_all(fetch, resource)
+        log(f"{resource}: {len(data[resource])}")
+    totals = {}
+    for resource in AUDIT_COUNT_ONLY:
+        totals[resource] = count_total(fetch, resource)
+        log(f"{resource}: {totals[resource]}")
+    code = scan_code(scan_dir) if scan_dir else None
+    audit = build_audit(data, totals, code)
+    check_no_free_text(audit)
+    os.makedirs(out, exist_ok=True)  # only after the API answered
+    with open(os.path.join(out, "audit.json"), "w", encoding="utf-8") as fh:
+        json.dump(audit, fh, indent=1, sort_keys=True)
+        fh.write("\n")
+    with open(os.path.join(out, "AUDIT.md"), "w", encoding="utf-8") as fh:
+        fh.write(render_audit(audit))
+    return audit
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description="Export a Lemon Squeezy store to JSON and CSV.")
-    p.add_argument("--out", default="lemonsqueezy-export", help="output folder (default: lemonsqueezy-export)")
+    p.add_argument("--out", default=None, help="output folder (default: lemonsqueezy-export, or ls-audit with --audit)")
     p.add_argument("--only", nargs="+", choices=RESOURCES, metavar="RESOURCE",
                    help="export only these resources: " + ", ".join(RESOURCES))
+    p.add_argument("--audit", action="store_true",
+                   help="write only audit.json and AUDIT.md: counts, no customer data")
+    p.add_argument("--scan-code", metavar="DIR", help="with --audit: count Lemon Squeezy calls in your source folder")
     args = p.parse_args(argv)
+    if args.scan_code and not args.audit:
+        p.error("--scan-code works only with --audit")
+    if args.only and args.audit:
+        p.error("--only can't be combined with --audit")
+    if args.scan_code and not os.path.isdir(args.scan_code):
+        p.error(f"--scan-code: {args.scan_code} is not a folder")
+    out = args.out or ("ls-audit" if args.audit else "lemonsqueezy-export")
     key = os.environ.get("LEMONSQUEEZY_API_KEY", "").strip()
     if not key:
         print("Set LEMONSQUEEZY_API_KEY (create one at app.lemonsqueezy.com/settings/api).", file=sys.stderr)
         return 2
     try:
-        export(make_fetcher(key), args.out, args.only or RESOURCES)
+        if args.audit:
+            run_audit(make_fetcher(key), out, args.scan_code)
+        else:
+            export(make_fetcher(key), out, args.only or RESOURCES)
     except ApiError as exc:
         print(f"ls_export: {exc}", file=sys.stderr)
         return 1
     except urllib.error.URLError as exc:
         print(f"ls_export: network error: {exc}", file=sys.stderr)
         return 1
-    print(f"Done. See {os.path.join(args.out, 'REPORT.md')}")
+    print(f"Done. See {os.path.join(out, 'AUDIT.md' if args.audit else 'REPORT.md')}")
     return 0
 
 
