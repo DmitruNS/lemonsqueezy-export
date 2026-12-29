@@ -53,6 +53,10 @@ class ApiError(Exception):
     pass
 
 
+class UnsafeAuditError(ValueError):
+    """The audit holds something outside the fixed lists; nothing is written."""
+
+
 def check_api_url(url: Any) -> str:
     """Accept only https URLs on api.lemonsqueezy.com/v1/; anything else is refused before a request is made."""
     parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
@@ -205,7 +209,8 @@ def export(fetch: Fetcher, out: str, resources: Sequence[str] = RESOURCES,
 AUDIT_FORMAT = 1
 AUDIT_DETAIL = ["stores", "products", "prices", "subscriptions", "license-keys", "webhooks"]
 AUDIT_COUNT_ONLY = ["customers", "orders", "order-items", "subscription-invoices",
-                    "license-key-instances", "discounts", "files"]   # read as meta.page.total, objects never downloaded
+                    "license-key-instances", "discounts", "files"]   # counted, objects never kept:
+# meta.page.total from a one-object request, or page by page when the response has no total (see count_total)
 LIVE_STATUSES = ("on_trial", "active", "paused", "past_due", "unpaid")
 SUB_STATUSES = LIVE_STATUSES + ("cancelled", "expired")
 PROCESSORS = ("stripe", "paypal")
@@ -379,8 +384,8 @@ AUDIT_WORDS = frozenset(SUB_STATUSES + PROCESSORS + KEY_STATUSES + PRODUCT_STATU
 def check_no_free_text(audit: Dict[str, Any]) -> None:
     """Refuse to write an audit that holds anything except counts and the fixed words above."""
 
-    def bad(path: str) -> ValueError:
-        return ValueError(f"audit would contain a value outside the fixed lists at {path or 'top level'}")
+    def bad(path: str) -> UnsafeAuditError:
+        return UnsafeAuditError(f"audit would contain a value outside the fixed lists at {path or 'top level'}")
 
     def walk(node: Any, path: str) -> None:
         if isinstance(node, dict):
@@ -545,6 +550,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
     except urllib.error.URLError as exc:
         print(f"ls_export: network error: {exc}", file=sys.stderr)
+        return 1
+    except UnsafeAuditError as exc:   # the message names only the place, never the value
+        print(f"ls_export: {exc}; nothing was written", file=sys.stderr)
         return 1
     print(f"Done. See {os.path.join(out, 'AUDIT.md' if args.audit else 'REPORT.md')}")
     return 0

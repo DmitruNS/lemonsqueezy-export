@@ -148,6 +148,22 @@ class FetcherTests(unittest.TestCase):
         self.assertEqual(req.get_header("Authorization"), "Bearer secret")
         self.assertEqual(req.get_header("Accept"), "application/vnd.api+json")
 
+    def test_unsafe_audit_is_a_message_not_a_traceback(self):
+        def fetch(url):
+            return {"data": [], "links": {}, "meta": {"page": {"total": 0}}}
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"LEMONSQUEEZY_API_KEY": "k"}), \
+                mock.patch.object(lx, "make_fetcher", return_value=fetch), \
+                mock.patch.object(lx, "build_audit", return_value={"format": 1, "stores": "jane@example.com"}), \
+                mock.patch("sys.stderr", err):
+            out = os.path.join(tmp, "a")
+            self.assertEqual(lx.main(["--audit", "--out", out]), 1)
+            self.assertFalse(os.path.exists(out))
+        self.assertIn("ls_export: audit would contain a value outside the fixed lists", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertNotIn("jane@example.com", err.getvalue())
+
     def test_missing_key(self):
         with mock.patch.dict(os.environ, {"LEMONSQUEEZY_API_KEY": ""}):
             self.assertEqual(lx.main([]), 2)
