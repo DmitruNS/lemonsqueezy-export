@@ -391,7 +391,7 @@ def check_no_free_text(audit: Dict[str, Any]) -> None:
         if isinstance(node, dict):
             for k, v in node.items():
                 if k not in AUDIT_WORDS:
-                    raise bad(f"{path}.{k}")
+                    raise bad(f"{path}.<key>")   # the path holds only keys already checked, never this one
                 walk(v, f"{path}.{k}")
         elif isinstance(node, list):
             for v in node:

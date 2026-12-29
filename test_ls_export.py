@@ -164,6 +164,23 @@ class FetcherTests(unittest.TestCase):
         self.assertNotIn("Traceback", err.getvalue())
         self.assertNotIn("jane@example.com", err.getvalue())
 
+    def test_refusal_names_only_known_keys(self):
+        for audit in ({"jane@example.com": 1}, {"stores": [{"jane@example.com": "x"}]},
+                      {"stores": {"by_status": {"jane@example.com": 1}}}):
+            with self.assertRaises(lx.UnsafeAuditError) as cm:
+                lx.check_no_free_text(audit)
+            self.assertNotIn("jane", str(cm.exception))
+            self.assertIn("<key>", str(cm.exception))
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"LEMONSQUEEZY_API_KEY": "k"}), \
+                mock.patch.object(lx, "make_fetcher", return_value=lambda url: {"data": [], "links": {}, "meta": {"page": {"total": 0}}}), \
+                mock.patch.object(lx, "build_audit", return_value={"stores": [{"jane@example.com": "x"}]}), \
+                mock.patch("sys.stderr", err):
+            self.assertEqual(lx.main(["--audit", "--out", os.path.join(tmp, "a")]), 1)
+        self.assertIn("at .stores.<key>", err.getvalue())
+        self.assertNotIn("jane@example.com", err.getvalue())
+
     def test_missing_key(self):
         with mock.patch.dict(os.environ, {"LEMONSQUEEZY_API_KEY": ""}):
             self.assertEqual(lx.main([]), 2)
