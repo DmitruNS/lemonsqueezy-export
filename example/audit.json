@@ -20,6 +20,7 @@
   "total": 4,
   "usable": 2,
   "usable_activations": 2,
+  "usable_activations_unknown": 0,
   "usable_by_activation_limit": {
    "2-5": 1,
    "unlimited": 1

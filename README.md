@@ -54,7 +54,7 @@ Both files hold counts only ([example/AUDIT.md](example/AUDIT.md)): stores by co
 
 What keeps customer data out:
 
-- Customers, orders, order items, invoices, activations, discounts and files are counted from the API's page total (`meta.page.total`), so those objects are never downloaded.
+- Customers, orders, order items, invoices, activations, discounts and files are counted from the API's page total (`meta.page.total`, requested with a one-object page). If a response has no page total, the script pages through that list and counts the objects without keeping or saving them.
 - Every text value in `audit.json` comes from a fixed list in the script (statuses, event names, two-letter country and three-letter currency codes). Anything else is counted as `other`.
 - Before writing, the script checks the whole audit against those lists and stops without writing anything if a value doesn't fit.
 - `--scan-code` reports how many times each kind of call appears and how many files have one. No file names, paths or lines.
@@ -77,6 +77,7 @@ So two groups of sellers need more than the guided tool: anyone whose app checks
 ## Notes
 
 - Use a live-mode API key. A test-mode key returns your test store, and the report warns if it sees test objects.
+- Links from API responses are followed only when they point to `https://api.lemonsqueezy.com/v1/`; anything else stops the run before a request is made, so the key isn't sent elsewhere.
 - The script stays under the API limit of 300 calls per minute and retries on `429` and server errors.
 - API keys stay in your environment. The script talks only to `api.lemonsqueezy.com`.
 - The export holds customer names and emails. Keep the folder somewhere private.

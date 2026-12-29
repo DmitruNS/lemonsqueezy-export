@@ -279,10 +279,6 @@ class AuditTests(unittest.TestCase):
                     lx.run_audit(fetch, out, log=lambda m: None)
             self.assertFalse(os.path.exists(out))
 
-    def test_count_total_falls_back_without_meta(self):
-        fetch, _ = fake_fetch_factory(FAKE)
-        self.assertEqual(lx.count_total(fetch, "customers"), 3)
-
     def test_scan_code_counts_without_paths(self):
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(os.path.join(root, "src", "secret-client-name"))
@@ -334,6 +330,81 @@ class AuditTests(unittest.TestCase):
                 self.assertEqual(sorted(os.listdir(os.path.join(d, "ls-audit"))), ["AUDIT.md", "audit.json"])
             finally:
                 os.chdir(cwd)
+
+
+class HostTests(unittest.TestCase):
+    @staticmethod
+    def unchecked_fetch():
+        """A fetcher that checks nothing: every page points to a foreign host; fails loudly if it is followed."""
+        def fetch(url):
+            if not url.startswith(lx.API):
+                raise AssertionError(f"followed a foreign link: {url}")
+            return {"data": [obj(1)], "links": {"next": "https://evil.example/v1/x"}}
+        return fetch
+
+    def test_foreign_next_link_is_refused_and_key_not_sent(self):
+        sent = []
+
+        def urlopen(req, timeout=60):
+            sent.append((req.full_url, req.get_header("Authorization")))
+            resp = mock.MagicMock()
+            body = {"data": [obj(1)], "links": {"next": "https://evil.example/v1/stores?page=2"}}
+            resp.__enter__.return_value.read.return_value = json.dumps(body).encode()
+            return resp
+
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+            fetch = lx.make_fetcher("KEY123", sleep=lambda s: None)
+            with self.assertRaises(lx.ApiError):
+                lx.list_all(fetch, "stores")
+            with self.assertRaises(lx.ApiError):
+                lx.count_total(self.unchecked_fetch(), "customers")
+            with self.assertRaises(lx.ApiError):    # list_all checks the link itself, not only the fetcher
+                lx.list_all(self.unchecked_fetch(), "stores")
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(all(u.startswith(lx.API) for u, _ in sent))
+
+    def test_fetcher_refuses_any_url_outside_the_api(self):
+        with mock.patch("urllib.request.urlopen") as m:
+            fetch = lx.make_fetcher("KEY123", sleep=lambda s: None)
+            for url in ("http://api.lemonsqueezy.com/v1/stores", "https://api.lemonsqueezy.com.evil.example/v1/stores",
+                        "https://user:pw@api.lemonsqueezy.com/v1/stores", "https://api.lemonsqueezy.com:8443/v1/stores",
+                        "https://api.lemonsqueezy.com/v2/stores", "//evil.example/v1/stores", None):
+                with self.assertRaises(lx.ApiError):
+                    fetch(url)
+        m.assert_not_called()
+
+    def test_count_total_without_meta_pages_through(self):
+        fetch, calls = fake_fetch_factory(FAKE)
+        self.assertEqual(lx.count_total(fetch, "customers"), 3)
+        self.assertEqual(len(calls), 3)          # one-object probe, then two pages of 2
+
+
+class OddValueTests(unittest.TestCase):
+    def test_non_numbers_and_non_dates_become_unknown(self):
+        data = {
+            "subscriptions": [obj(1, status="active", renews_at="eve.secret@x.org"),
+                              obj(2, status="active", renews_at="2027-01-05T00:00:00Z"),
+                              obj(3, status="active", renews_at=12345)],
+            "license-keys": [obj(10, status="active", instances_count="eve@x.org", activation_limit="Mallory",
+                                 expires_at="not a date"),
+                             obj(11, status="active", instances_count=3, activation_limit=True, expires_at=None)],
+        }
+        a = lx.build_audit(data, {})
+        lx.check_no_free_text(a)
+        self.assertEqual(a["subscriptions"]["still_billing_next_renewal"], {"before_shutdown": 1, "unknown": 2})
+        k = a["license_keys"]
+        self.assertEqual((k["usable_activations"], k["usable_activations_unknown"]), (3, 1))
+        self.assertEqual(k["usable_by_activation_limit"], {"unknown": 2})
+        self.assertEqual(k["usable_expiry"], {"never": 1, "unknown": 1})
+        text = json.dumps(a) + lx.render_audit(a)
+        for secret in ("eve.secret", "eve@x.org", "Mallory", "not a date", "12345"):
+            self.assertNotIn(secret, text)
+        self.assertIn("activation count that isn't a number: 1", lx.render_audit(a))
+
+    def test_full_report_survives_a_non_numeric_activation_count(self):
+        rep = lx.build_report({"license-keys": [obj(1, status="active", instances_count="eve@x.org"),
+                                                obj(2, status="active", instances_count=2)]})
+        self.assertIn("2 key(s) not expired or disabled, with 2 activation(s)", rep)
 
 if __name__ == "__main__":
     unittest.main()

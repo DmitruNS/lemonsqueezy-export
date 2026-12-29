@@ -30,7 +30,8 @@ import urllib.request
 from collections import Counter
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
-API = "https://api.lemonsqueezy.com/v1/"
+API_HOST = "api.lemonsqueezy.com"
+API = f"https://{API_HOST}/v1/"
 HEADERS = {
     "Accept": "application/vnd.api+json",
     "Content-Type": "application/vnd.api+json",
@@ -52,10 +53,20 @@ class ApiError(Exception):
     pass
 
 
+def check_api_url(url: Any) -> str:
+    """Accept only https URLs on api.lemonsqueezy.com/v1/; anything else is refused before a request is made."""
+    parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+    if not parts or parts.scheme != "https" or parts.hostname != API_HOST or parts.port not in (None, 443) \
+            or parts.username or parts.password or not parts.path.startswith("/v1/"):
+        raise ApiError("refused a link outside https://api.lemonsqueezy.com/v1/ (the API key is sent only there)")
+    return url
+
+
 def make_fetcher(api_key: str, sleep: Callable[[float], None] = time.sleep) -> Fetcher:
     last = [0.0]
 
     def fetch(url: str) -> Dict[str, Any]:
+        check_api_url(url)  # the key goes only to api.lemonsqueezy.com
         for attempt in range(6):
             wait = MIN_INTERVAL - (time.monotonic() - last[0])
             if wait > 0:
@@ -84,6 +95,8 @@ def list_all(fetch: Fetcher, resource: str) -> List[Dict[str, Any]]:
         page = fetch(url)
         items.extend(page.get("data") or [])
         url = (page.get("links") or {}).get("next")
+        if url:
+            check_api_url(url)
     return items
 
 
@@ -145,7 +158,7 @@ def build_report(data: Dict[str, List[Dict[str, Any]]]) -> str:
     if not keys:
         lines.append("None.")
     else:
-        activations = sum(int(k.get("instances_count") or 0) for k in active_keys)
+        activations = sum(whole(k.get("instances_count")) or 0 for k in active_keys)
         lines.append(f"{len(active_keys)} key(s) not expired or disabled, with {activations} activation(s).")
         lines += ["", "Lemon Squeezy's migration docs say Managed Payments doesn't deliver files, links or license keys. "
                       "If your app checks keys against the Lemon Squeezy license API, it needs another key server "
@@ -222,17 +235,38 @@ def pick(value: Any, allowed: Sequence[str]) -> str:
     return value if isinstance(value, str) and value in allowed else "other"
 
 
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ].*)?$")
+
+
 def date_bucket(value: Any) -> str:
-    """'none', 'before_shutdown' or 'on_or_after_shutdown' for an ISO 8601 date-time."""
-    if not isinstance(value, str) or len(value) < 10:
+    """'none', 'before_shutdown', 'on_or_after_shutdown', or 'unknown' when the value isn't an ISO 8601 date."""
+    if value is None or value == "":
         return "none"
+    if not isinstance(value, str) or not DATE.match(value):
+        return "unknown"
     return "before_shutdown" if value[:10] < SHUTDOWN else "on_or_after_shutdown"
 
 
+def whole(value: Any) -> Optional[int]:
+    """The value as a non-negative whole number, or None when it isn't one."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None
+
+
 def limit_bucket(value: Any) -> str:
-    if not isinstance(value, int) or value <= 0:
+    if value is None:
         return "unlimited"
-    return "1" if value == 1 else "2-5" if value <= 5 else "6+"
+    n = whole(value)
+    if n is None:
+        return "unknown"
+    if n == 0:
+        return "unlimited"
+    return "1" if n == 1 else "2-5" if n <= 5 else "6+"
 
 
 def counted(values: Iterable[str]) -> Dict[str, int]:
@@ -242,9 +276,18 @@ def counted(values: Iterable[str]) -> Dict[str, int]:
 def count_total(fetch: Fetcher, resource: str) -> int:
     page = fetch(f"{API}{resource}?page%5Bsize%5D=1")
     total = ((page.get("meta") or {}).get("page") or {}).get("total")
-    if isinstance(total, int):
+    if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
         return total
-    return len(list_all(fetch, resource))
+    # No page total in the response: page through and count, keeping no objects.
+    count = 0
+    url: Optional[str] = f"{API}{resource}?page%5Bsize%5D={PAGE_SIZE}"
+    while url:
+        page = fetch(url)
+        count += len(page.get("data") or [])
+        url = (page.get("links") or {}).get("next")
+        if url:
+            check_api_url(url)
+    return count
 
 
 def build_audit(data: Dict[str, List[Dict[str, Any]]], totals: Dict[str, int],
@@ -291,7 +334,9 @@ def build_audit(data: Dict[str, List[Dict[str, Any]]], totals: Dict[str, int],
             "total": len(keys),
             "by_status": counted(key_status(k) for k in keys),
             "usable": len(usable),
-            "usable_activations": sum(int(k.get("instances_count") or 0) for k in usable),
+            "usable_activations": sum(whole(k.get("instances_count")) or 0 for k in usable),
+            "usable_activations_unknown": sum(1 for k in usable
+                                              if k.get("instances_count") is not None and whole(k.get("instances_count")) is None),
             "usable_by_activation_limit": counted(limit_bucket(k.get("activation_limit")) for k in usable),
             "usable_expiry": counted("never" if not k.get("expires_at") else date_bucket(k.get("expires_at")) for k in usable),
             "test_mode": sum(1 for k in keys if k.get("test_mode")),
@@ -311,7 +356,7 @@ def build_audit(data: Dict[str, List[Dict[str, Any]]], totals: Dict[str, int],
 AUDIT_KEYS = ("format", "tool", "shutdown", "stores", "products", "prices", "subscriptions", "license_keys",
               "webhooks", "counts", "code", "total", "by_status", "by_category", "still_billing",
               "still_billing_by_processor", "still_billing_by_interval", "still_billing_next_renewal",
-              "test_mode", "usable", "usable_activations", "usable_by_activation_limit", "usable_expiry",
+              "test_mode", "usable", "usable_activations", "usable_activations_unknown", "usable_by_activation_limit", "usable_expiry",
               "events", "country", "currency", "files_scanned", "files_with_matches", "patterns")
 AUDIT_WORDS = frozenset(SUB_STATUSES + PROCESSORS + KEY_STATUSES + PRODUCT_STATUSES + PRICE_CATEGORIES + INTERVALS
                         + WEBHOOK_EVENTS + tuple(CODE_PATTERNS) + tuple(AUDIT_COUNT_ONLY) + AUDIT_KEYS
@@ -417,6 +462,8 @@ def render_audit(audit: Dict[str, Any]) -> str:
               f"- all: {k['total']} ({items(k['by_status'])})",
               f"- usable (active or inactive, not disabled): {k['usable']}, with {k['usable_activations']} activation(s)",
               f"- usable, by activation limit: {items(k['usable_by_activation_limit'])}",
+              *([f"- usable with an activation count that isn't a number: {k['usable_activations_unknown']}"]
+                if k["usable_activations_unknown"] else []),
               f"- usable, expiry: {items(k['usable_expiry'])}",
               "", "## Webhooks", "",
               f"- endpoints: {w['total']}",
